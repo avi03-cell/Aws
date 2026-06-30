@@ -1,0 +1,76 @@
+#!/bin/bash
+# Private web server bootstrap: install Nginx, host the sample website, and
+# fall back to a generated page if the download fails. Listens on port 80 only.
+set -euxo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+# --- Robust bootstrap prelude --------------------------------------------------
+# This instance is in a PRIVATE subnet: its only egress is the NAT Gateway, whose
+# data path can lag instance boot by a minute. Without this guard, apt runs before
+# the network is usable and nginx never installs (proxy returns 502). Subnets here
+# have no IPv6, so force IPv4 to avoid long dead-end connection attempts.
+echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
+
+for i in $(seq 1 30); do
+  if curl -4 -fsS -m 5 -o /dev/null http://archive.ubuntu.com/; then break; fi
+  echo "waiting for outbound network via NAT ($i/30)..."
+  sleep 10
+done
+
+# Retry apt to ride out any remaining transient failures.
+apt_retry() { for n in $(seq 1 5); do apt-get "$@" && return 0; echo "apt retry $n"; sleep 15; done; return 1; }
+
+apt_retry update -y
+apt_retry install -y nginx curl ca-certificates tar unzip
+# -------------------------------------------------------------------------------
+
+WEBROOT="/var/www/html"
+mkdir -p "$WEBROOT"
+rm -rf "$WEBROOT"/*
+
+TMPDIR="$(mktemp -d)"
+
+# Try to fetch the sample website. It may be a single HTML file or an archive.
+if curl -4 -fsSL -m 60 "${sample_website_url}" -o "$TMPDIR/site_download"; then
+  if tar -tzf "$TMPDIR/site_download" >/dev/null 2>&1; then
+    # tar.gz: strip the top-level directory most repo tarballs include
+    tar -xzf "$TMPDIR/site_download" -C "$WEBROOT" --strip-components=1 \
+      || tar -xzf "$TMPDIR/site_download" -C "$WEBROOT"
+  elif unzip -t "$TMPDIR/site_download" >/dev/null 2>&1; then
+    unzip -o "$TMPDIR/site_download" -d "$WEBROOT"
+  else
+    cp "$TMPDIR/site_download" "$WEBROOT/index.html"
+  fi
+fi
+
+# If the archive nested the site (e.g. dist/index.html), promote it to the root.
+if [ ! -f "$WEBROOT/index.html" ]; then
+  FOUND="$(find "$WEBROOT" -name index.html -print -quit 2>/dev/null || true)"
+  if [ -n "$FOUND" ]; then
+    cp -a "$(dirname "$FOUND")"/. "$WEBROOT"/
+  fi
+fi
+
+# Last resort: generated fallback page so the backend always answers on port 80.
+if [ ! -f "$WEBROOT/index.html" ]; then
+  cat > "$WEBROOT/index.html" <<EOF
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>${hostname} - fallback</title></head>
+<body style="font-family:sans-serif;max-width:680px;margin:3rem auto">
+  <h1>Private web server: ${hostname}</h1>
+  <ul>
+    <li><strong>OS hostname:</strong> $(hostname)</li>
+    <li><strong>Private IP:</strong> $(hostname -I | awk '{print $1}')</li>
+    <li><strong>Deployed (UTC):</strong> $(date -u)</li>
+  </ul>
+  <p>The sample website download failed; this is the Terraform-generated fallback page.</p>
+</body>
+</html>
+EOF
+fi
+
+chown -R www-data:www-data "$WEBROOT"
+
+systemctl enable nginx
+systemctl restart nginx

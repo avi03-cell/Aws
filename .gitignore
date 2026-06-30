@@ -1,0 +1,18 @@
+# Terraform
+.terraform/
+# NOTE: .terraform.lock.hcl is intentionally committed to pin provider versions.
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+
+# Local variable files (may contain secrets)
+terraform.tfvars
+*.auto.tfvars
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Plan output
+*.tfplan

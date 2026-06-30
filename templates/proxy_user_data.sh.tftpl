@@ -1,0 +1,107 @@
+#!/bin/bash
+# Public reverse proxy bootstrap: Nginx forwards public traffic to the private
+# web backend over the VPC, and (optionally) Certbot issues a Let's Encrypt cert
+# and enables HTTP->HTTPS redirect. NAT is NOT used for this inbound path - the
+# proxy holds the public IP/EIP directly.
+set -euxo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+# --- Robust bootstrap prelude (force IPv4, wait for network, retry apt) --------
+echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
+
+for i in $(seq 1 30); do
+  if curl -4 -fsS -m 5 -o /dev/null http://archive.ubuntu.com/; then break; fi
+  echo "waiting for outbound network ($i/30)..."
+  sleep 10
+done
+
+apt_retry() { for n in $(seq 1 5); do apt-get "$@" && return 0; echo "apt retry $n"; sleep 15; done; return 1; }
+
+apt_retry update -y
+apt_retry install -y nginx
+# -------------------------------------------------------------------------------
+
+BACKEND="${web_backend_ip}"
+DOMAIN="${domain_name}"
+
+# Base HTTP reverse-proxy vhost. Certbot rewrites this to add TLS + redirect.
+cat > /etc/nginx/sites-available/reverse-proxy <<EOF
+server {
+    listen 80;
+    server_name ${domain_name != "" ? domain_name : "_"};
+
+    location / {
+        proxy_pass http://${web_backend_ip};
+        proxy_set_header Host              \$host;
+        proxy_set_header X-Real-IP         \$remote_addr;
+        proxy_set_header X-Forwarded-For   \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+EOF
+
+ln -sf /etc/nginx/sites-available/reverse-proxy /etc/nginx/sites-enabled/reverse-proxy
+rm -f /etc/nginx/sites-enabled/default
+
+nginx -t
+systemctl enable nginx
+systemctl restart nginx
+
+%{ if enable_letsencrypt ~}
+if [ -n "$DOMAIN" ]; then
+  apt_retry install -y certbot python3-certbot-nginx
+
+  # --- Self-healing TLS bootstrap ----------------------------------------------
+  # The domain is managed outside this account's Route53, so DNS is updated by
+  # hand. On a destroy+reapply the proxy EIP changes, and Certbot's HTTP-01
+  # challenge fails until DNS is repointed. A one-shot certbot would give up.
+  # Instead, a systemd timer retries issuance until DNS resolves to this host,
+  # then installs the cert (enabling 443 + HTTP->HTTPS redirect) and stops
+  # itself. This is what lets HTTPS survive destroy/reapply unattended.
+  cat > /usr/local/bin/obtain-cert.sh <<'SCRIPT'
+#!/bin/bash
+set -e
+DOMAIN="${domain_name}"
+EMAIL="${letsencrypt_email}"
+# Already issued? Make sure the timer is off and exit.
+if [ -d "/etc/letsencrypt/live/$DOMAIN" ]; then
+  systemctl disable --now certbot-bootstrap.timer 2>/dev/null || true
+  exit 0
+fi
+# Attempt issuance; --nginx serves the challenge and wires up 443 + redirect.
+if certbot --nginx --non-interactive --agree-tos --redirect -m "$EMAIL" -d "$DOMAIN"; then
+  systemctl disable --now certbot-bootstrap.timer 2>/dev/null || true
+fi
+SCRIPT
+  chmod +x /usr/local/bin/obtain-cert.sh
+
+  cat > /etc/systemd/system/certbot-bootstrap.service <<'UNIT'
+[Unit]
+Description=Obtain Lets Encrypt certificate once DNS points to this proxy
+After=network-online.target nginx.service
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/obtain-cert.sh
+UNIT
+
+  # Retry every 15 min (stays under Lets Encrypt's failed-validation rate limit).
+  cat > /etc/systemd/system/certbot-bootstrap.timer <<'UNIT'
+[Unit]
+Description=Retry Lets Encrypt issuance until DNS resolves and it succeeds
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=15min
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
+
+  systemctl daemon-reload
+  systemctl enable --now certbot-bootstrap.timer
+
+  # Best-effort immediate attempt (succeeds right away if DNS already points here).
+  /usr/local/bin/obtain-cert.sh || true
+  # -----------------------------------------------------------------------------
+fi
+%{ endif ~}

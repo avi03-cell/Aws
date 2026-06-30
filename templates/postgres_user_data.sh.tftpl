@@ -1,0 +1,62 @@
+#!/bin/bash
+# Standalone PostgreSQL on EC2 (not RDS/Aurora). Configures listen_addresses,
+# SCRAM auth, and a pg_hba.conf restricted to the allowed CIDRs. The security
+# group is the primary network gate; pg_hba is defense in depth.
+set -euxo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+# --- Robust bootstrap prelude (force IPv4, wait for network, retry apt) --------
+echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
+
+for i in $(seq 1 30); do
+  if curl -4 -fsS -m 5 -o /dev/null http://archive.ubuntu.com/; then break; fi
+  echo "waiting for outbound network ($i/30)..."
+  sleep 10
+done
+
+apt_retry() { for n in $(seq 1 5); do apt-get "$@" && return 0; echo "apt retry $n"; sleep 15; done; return 1; }
+
+apt_retry update -y
+apt_retry install -y postgresql postgresql-contrib
+# -------------------------------------------------------------------------------
+
+# Detect the installed major version directory (Ubuntu distro default).
+PG_VERSION="$(ls /etc/postgresql | head -n1)"
+PG_DIR="/etc/postgresql/$PG_VERSION/main"
+PG_CONF="$PG_DIR/postgresql.conf"
+PG_HBA="$PG_DIR/pg_hba.conf"
+
+# Listen on all interfaces and require SCRAM password hashing.
+sed -i "s/^#\?listen_addresses.*/listen_addresses = '*'/" "$PG_CONF"
+sed -i "s/^#\?password_encryption.*/password_encryption = scram-sha-256/" "$PG_CONF"
+
+# Append restricted host rules. Each allowed CIDR + the VPC CIDR may connect.
+cat >> "$PG_HBA" <<EOF
+
+# ---- Managed by Terraform user_data: restricted external + intra-VPC access ----
+%{ for cidr in allowed_cidrs ~}
+host    all    all    ${cidr}    scram-sha-256
+%{ endfor ~}
+host    all    all    ${vpc_cidr}    scram-sha-256
+EOF
+
+systemctl enable postgresql
+systemctl restart postgresql
+
+# Create the application role idempotently (SCRAM hash applied on set).
+sudo -u postgres psql -v ON_ERROR_STOP=1 <<EOF
+DO \$\$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '${postgres_username}') THEN
+    CREATE ROLE ${postgres_username} LOGIN PASSWORD '${postgres_password}';
+  ELSE
+    ALTER ROLE ${postgres_username} WITH LOGIN PASSWORD '${postgres_password}';
+  END IF;
+END
+\$\$;
+EOF
+
+# Create the application database if it does not already exist.
+if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname = '${postgres_db_name}'" | grep -q 1; then
+  sudo -u postgres createdb -O "${postgres_username}" "${postgres_db_name}"
+fi
